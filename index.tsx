@@ -1,53 +1,72 @@
 /*
  * Vencord PGP - End-to-end encryption for Discord
  * https://github.com/17z7h0m4s/vencord-pgp
- * 
+ *
  * Inspired by gnupg-discord (https://github.com/ibnaleem/gnupg-discord)
  * Uses OpenPGP.js (https://openpgpjs.org/)
- * 
+ *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption } from "@api/Commands";
 import { definePluginSettings } from "@api/Settings";
 import { Logger } from "@utils/Logger";
 import { Margins } from "@utils/margins";
-import { ModalCloseButton, ModalContent, ModalHeader, ModalRoot, ModalSize, openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
-import { Button, Forms, React, Select, TabBar, Text, TextArea, TextInput, Toasts, UserStore } from "@webpack/common";
+import { RenderModalProps } from "@vencord/discord-types";
+import { Button, Forms, Modal, openModal, React, Select, TabBar, Text, TextArea, TextInput, Toasts, useCallback, useEffect, UserStore, useState } from "@webpack/common";
 
 const logger = new Logger("PGP");
 
-// React hooks - accessed via React object to avoid load-time issues
-const useState = (init: any) => React.useState(init);
-const useEffect = (fn: any, deps?: any) => React.useEffect(fn, deps);
-const useCallback = (fn: any, deps: any) => React.useCallback(fn, deps);
-
 // ============================================================================
-// OPENPGP LOADER - Load from CDN
+// OPENPGP LOADER
 // ============================================================================
 
 let openpgp: any = null;
 let openpgpLoaded = false;
 let openpgpLoadPromise: Promise<void> | null = null;
 
+const OPENPGP_CDN_URLS = [
+    "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/dist/openpgp.min.js",
+    "https://unpkg.com/openpgp@5.11.2/dist/openpgp.min.js",
+];
+
 async function loadOpenPGP(): Promise<void> {
     if (openpgpLoaded) return;
     if (openpgpLoadPromise) return openpgpLoadPromise;
 
-    openpgpLoadPromise = new Promise((resolve, reject) => {
-        const script = document.createElement("script");
-        script.src = "https://unpkg.com/openpgp@5.11.0/dist/openpgp.min.js";
-        script.onload = () => {
+    openpgpLoadPromise = (async () => {
+        if ((window as any).openpgp) {
             openpgp = (window as any).openpgp;
             openpgpLoaded = true;
-            logger.info("OpenPGP.js loaded from CDN");
-            resolve();
-        };
-        script.onerror = () => {
-            reject(new Error("Failed to load OpenPGP.js from CDN"));
-        };
-        document.head.appendChild(script);
-    });
+            logger.info("OpenPGP.js already available");
+            return;
+        }
+
+        let lastError: unknown;
+        for (const src of OPENPGP_CDN_URLS) {
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const script = document.createElement("script");
+                    script.src = src;
+                    script.async = true;
+                    script.onload = () => resolve();
+                    script.onerror = () => reject(new Error(`Failed to load ${src}`));
+                    document.head.appendChild(script);
+                });
+
+                openpgp = (window as any).openpgp;
+                if (!openpgp) throw new Error("openpgp global missing after script load");
+                openpgpLoaded = true;
+                logger.info(`OpenPGP.js loaded from ${src}`);
+                return;
+            } catch (err) {
+                lastError = err;
+                logger.warn("CDN load failed, trying next:", err);
+            }
+        }
+        throw lastError ?? new Error("Failed to load OpenPGP.js from all CDNs");
+    })();
 
     return openpgpLoadPromise;
 }
@@ -63,21 +82,19 @@ function requireOpenPGP() {
 // CONSTANTS
 // ============================================================================
 
-const PGP_BLOCK_REGEX = /-----BEGIN PGP MESSAGE-----[\s\S]*?-----END PGP MESSAGE-----/g;
-
-export const KEYSERVERS = {
+const KEYSERVERS = {
     OPENPGP: "https://keys.openpgp.org",
     UBUNTU: "https://keyserver.ubuntu.com",
     MIT: "https://pgp.mit.edu",
 } as const;
 
-export type KeyserverName = keyof typeof KEYSERVERS;
+type KeyserverName = keyof typeof KEYSERVERS;
 
 // ============================================================================
 // SETTINGS
 // ============================================================================
 
-export const settings = definePluginSettings({
+const settings = definePluginSettings({
     privateKey: {
         type: OptionType.STRING,
         description: "Your PGP private key (armored format)",
@@ -145,8 +162,7 @@ class KeyManager {
     }
 
     private saveKeys(): void {
-        const obj = Object.fromEntries(this.keyCache);
-        settings.store.knownPublicKeys = JSON.stringify(obj);
+        settings.store.knownPublicKeys = JSON.stringify(Object.fromEntries(this.keyCache));
     }
 
     async importPublicKeyForUser(userId: string, armoredKey: string): Promise<StoredKey> {
@@ -214,7 +230,7 @@ class PGPEngine {
         const pgp = requireOpenPGP();
         const privateKeyArmored = settings.store.privateKey;
         const publicKeyArmored = settings.store.publicKey;
-        const passphrase = settings.store.passphrase;
+        const { passphrase } = settings.store;
 
         if (!privateKeyArmored || !publicKeyArmored) {
             this.cachedPrivateKey = null;
@@ -231,12 +247,19 @@ class PGPEngine {
             logger.info("Key pair loaded");
         } catch (err) {
             logger.error("Failed to load key pair:", err);
+            this.cachedPrivateKey = null;
+            this.cachedPublicKey = null;
         }
     }
 
-    async generateKeyPair(name: string, email: string, passphrase: string, type: "ecc" | "rsa" = "ecc"): Promise<{ publicKey: string; privateKey: string }> {
+    async generateKeyPair(
+        name: string,
+        email: string,
+        passphrase: string,
+        type: "ecc" | "rsa" = "ecc"
+    ): Promise<{ publicKey: string; privateKey: string }> {
         const pgp = requireOpenPGP();
-        
+
         const keyOptions: any = {
             type,
             userIDs: [{ name, email }],
@@ -260,9 +283,9 @@ class PGPEngine {
 
     async importPrivateKey(armoredKey: string, passphrase: string): Promise<void> {
         const pgp = requireOpenPGP();
-        const privateKey = await pgp.readPrivateKey({ armoredKey });
+        let privateKey = await pgp.readPrivateKey({ armoredKey });
         if (!privateKey.isDecrypted()) {
-            await pgp.decryptKey({ privateKey, passphrase });
+            privateKey = await pgp.decryptKey({ privateKey, passphrase });
         }
         const publicKey = privateKey.toPublic().armor();
         settings.store.privateKey = armoredKey;
@@ -273,12 +296,16 @@ class PGPEngine {
 
     async encrypt(plaintext: string, recipientPublicKey: string, sign: boolean = true): Promise<string> {
         const pgp = requireOpenPGP();
-        const encryptionKeys = await pgp.readKey({ armoredKey: recipientPublicKey });
-        
+        const encryptionKey = await pgp.readKey({ armoredKey: recipientPublicKey });
+
+        const encryptionKeys = this.cachedPublicKey
+            ? [encryptionKey, this.cachedPublicKey]
+            : [encryptionKey];
+
         const options: any = {
             message: await pgp.createMessage({ text: plaintext }),
-            encryptionKeys: this.cachedPublicKey ? [encryptionKeys, this.cachedPublicKey] : encryptionKeys,
-            format: "armored"
+            encryptionKeys,
+            format: "armored",
         };
 
         if (sign && this.cachedPrivateKey) {
@@ -297,16 +324,15 @@ class PGPEngine {
         const message = await pgp.readMessage({ armoredMessage });
         const options: any = {
             message,
-            decryptionKeys: this.cachedPrivateKey
+            decryptionKeys: this.cachedPrivateKey,
         };
 
-        // Add verification keys
         const verificationKeys: any[] = [];
         if (this.cachedPublicKey) verificationKeys.push(this.cachedPublicKey);
         for (const key of this.keyManager.getAllPublicKeys()) {
             try {
                 verificationKeys.push(await pgp.readKey({ armoredKey: key }));
-            } catch { /* skip */ }
+            } catch { /* skip invalid */ }
         }
         if (verificationKeys.length > 0) options.verificationKeys = verificationKeys;
 
@@ -330,7 +356,11 @@ class PGPEngine {
         const pgp = requireOpenPGP();
         if (!this.cachedPrivateKey) throw new Error("No private key configured");
         const message = await pgp.createCleartextMessage({ text });
-        return await pgp.sign({ message, signingKeys: this.cachedPrivateKey, format: "armored" });
+        return await pgp.sign({
+            message,
+            signingKeys: this.cachedPrivateKey,
+            format: "armored",
+        });
     }
 
     async verify(signedMessage: string): Promise<{ valid: boolean; text: string; signedBy?: string }> {
@@ -340,8 +370,9 @@ class PGPEngine {
             const verificationKeys: any[] = [];
             if (this.cachedPublicKey) verificationKeys.push(this.cachedPublicKey);
             for (const key of this.keyManager.getAllPublicKeys()) {
-                try { verificationKeys.push(await pgp.readKey({ armoredKey: key })); }
-                catch { /* skip */ }
+                try {
+                    verificationKeys.push(await pgp.readKey({ armoredKey: key }));
+                } catch { /* skip */ }
             }
 
             if (verificationKeys.length === 0) {
@@ -352,7 +383,7 @@ class PGPEngine {
             for (const sig of signatures) {
                 try {
                     await sig.verified;
-                    return { valid: true, text, signedBy: sig.keyID.toHex() };
+                    return { valid: true, text, signedBy: sig.keyID?.toHex?.() };
                 } catch { /* try next */ }
             }
             return { valid: false, text };
@@ -376,14 +407,25 @@ class PGPEngine {
         };
     }
 
-    async searchKeyserver(query: string, keyserver: KeyserverName = "OPENPGP"): Promise<{ found: boolean; keys: string[] }> {
+    async searchKeyserver(
+        query: string,
+        keyserver: KeyserverName = "OPENPGP"
+    ): Promise<{ found: boolean; keys: string[] }> {
         const serverUrl = KEYSERVERS[keyserver];
         try {
-            const searchParam = query.includes("@") ? query : (query.startsWith("0x") ? query : `0x${query}`);
-            const response = await fetch(`${serverUrl}/pks/lookup?op=get&options=mr&search=${encodeURIComponent(searchParam)}`);
+            const searchParam = query.includes("@")
+                ? query
+                : query.startsWith("0x")
+                    ? query
+                    : `0x${query}`;
+            const response = await fetch(
+                `${serverUrl}/pks/lookup?op=get&options=mr&search=${encodeURIComponent(searchParam)}`
+            );
             if (response.ok) {
                 const text = await response.text();
-                const keys = text.match(/-----BEGIN PGP PUBLIC KEY BLOCK-----[\s\S]*?-----END PGP PUBLIC KEY BLOCK-----/g) || [];
+                const keys =
+                    text.match(/-----BEGIN PGP PUBLIC KEY BLOCK-----[\s\S]*?-----END PGP PUBLIC KEY BLOCK-----/g) ||
+                    [];
                 return { found: keys.length > 0, keys };
             }
             return { found: false, keys: [] };
@@ -392,9 +434,17 @@ class PGPEngine {
         }
     }
 
-    hasKeyPair(): boolean { return this.cachedPrivateKey !== null; }
-    getFingerprint(): string | null { return this.cachedPublicKey?.getFingerprint().toUpperCase() || null; }
-    getPublicKey(): string | null { return settings.store.publicKey || null; }
+    hasKeyPair(): boolean {
+        return this.cachedPrivateKey !== null;
+    }
+
+    getFingerprint(): string | null {
+        return this.cachedPublicKey?.getFingerprint().toUpperCase() || null;
+    }
+
+    getPublicKey(): string | null {
+        return settings.store.publicKey || null;
+    }
 
     clearKeys(): void {
         settings.store.privateKey = "";
@@ -406,118 +456,173 @@ class PGPEngine {
 }
 
 // ============================================================================
-// GLOBAL INSTANCES
+// GLOBALS
 // ============================================================================
 
 const keyManager = new KeyManager();
 const pgpEngine = new PGPEngine(keyManager);
 
-// ============================================================================
-// HELPER
-// ============================================================================
-
 function formatFingerprint(fp: string): string {
     return fp.match(/.{1,4}/g)?.join(" ") || fp;
 }
 
+function toast(message: string, type: typeof Toasts.Type[keyof typeof Toasts.Type] = Toasts.Type.MESSAGE) {
+    Toasts.show({ message, type, id: Toasts.genId() });
+}
+
 // ============================================================================
-// UI COMPONENTS
+// UI
 // ============================================================================
 
-enum Tab { MyKey = "my-key", Contacts = "contacts", Generate = "generate", Import = "import", Keyserver = "keyserver" }
+enum Tab {
+    MyKey = "my-key",
+    Contacts = "contacts",
+    Generate = "generate",
+    Import = "import",
+    Keyserver = "keyserver",
+}
 
-function KeyManagerModal({ onClose }: { onClose: () => void }) {
+interface KeyInfo {
+    fingerprint: string;
+    userIDs: string[];
+    created: Date;
+}
+
+interface KeyserverResult {
+    key: string;
+    info: KeyInfo | null;
+}
+
+function KeyManagerModal(props: RenderModalProps) {
     const [tab, setTab] = useState<Tab>(Tab.MyKey);
     const [ready, setReady] = useState(openpgpLoaded);
 
     useEffect(() => {
         if (!openpgpLoaded) {
-            loadOpenPGP().then(() => setReady(true)).catch(() => setReady(false));
+            loadOpenPGP()
+                .then(() => setReady(true))
+                .catch(() => setReady(false));
         }
     }, []);
 
     if (!ready) {
         return (
-            <ModalRoot size={ModalSize.MEDIUM}>
-                <ModalHeader>
-                    <Text variant="heading-lg/semibold">🔐 PGP Key Manager</Text>
-                    <ModalCloseButton onClick={onClose} />
-                </ModalHeader>
-                <ModalContent>
-                    <div style={{ padding: "32px", textAlign: "center" }}>
-                        <Text variant="text-lg/normal">Loading OpenPGP.js...</Text>
-                    </div>
-                </ModalContent>
-            </ModalRoot>
+            <Modal {...props} title="🔐 PGP Key Manager" size="md">
+                <div style={{ padding: "32px", textAlign: "center" }}>
+                    <Text variant="text-lg/normal">Loading OpenPGP.js...</Text>
+                </div>
+            </Modal>
         );
     }
 
     return (
-        <ModalRoot size={ModalSize.LARGE}>
-            <ModalHeader>
-                <Text variant="heading-lg/semibold">🔐 PGP Key Manager</Text>
-                <ModalCloseButton onClick={onClose} />
-            </ModalHeader>
-            <ModalContent>
-                <TabBar type="top" look="brand" selectedItem={tab} onItemSelect={setTab} className={Margins.bottom16}>
-                    <TabBar.Item id={Tab.MyKey}>My Key</TabBar.Item>
-                    <TabBar.Item id={Tab.Contacts}>Contacts</TabBar.Item>
-                    <TabBar.Item id={Tab.Generate}>Generate</TabBar.Item>
-                    <TabBar.Item id={Tab.Import}>Import</TabBar.Item>
-                    <TabBar.Item id={Tab.Keyserver}>Keyserver</TabBar.Item>
-                </TabBar>
-                {tab === Tab.MyKey && <MyKeyTab />}
-                {tab === Tab.Contacts && <ContactsTab />}
-                {tab === Tab.Generate && <GenerateTab />}
-                {tab === Tab.Import && <ImportTab />}
-                {tab === Tab.Keyserver && <KeyserverTab />}
-            </ModalContent>
-        </ModalRoot>
+        <Modal {...props} title="🔐 PGP Key Manager" size="lg">
+            <TabBar
+                type="top"
+                look="brand"
+                selectedItem={tab}
+                onItemSelect={setTab}
+                className={Margins.bottom16}
+            >
+                <TabBar.Item id={Tab.MyKey}>My Key</TabBar.Item>
+                <TabBar.Item id={Tab.Contacts}>Contacts</TabBar.Item>
+                <TabBar.Item id={Tab.Generate}>Generate</TabBar.Item>
+                <TabBar.Item id={Tab.Import}>Import</TabBar.Item>
+                <TabBar.Item id={Tab.Keyserver}>Keyserver</TabBar.Item>
+            </TabBar>
+            {tab === Tab.MyKey && <MyKeyTab />}
+            {tab === Tab.Contacts && <ContactsTab />}
+            {tab === Tab.Generate && <GenerateTab />}
+            {tab === Tab.Import && <ImportTab />}
+            {tab === Tab.Keyserver && <KeyserverTab />}
+        </Modal>
     );
 }
 
 function MyKeyTab() {
-    const [keyInfo, setKeyInfo] = useState<any>(null);
+    const [keyInfo, setKeyInfo] = useState<KeyInfo | null>(null);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
         (async () => {
             const pk = pgpEngine.getPublicKey();
             if (pk) {
-                try { setKeyInfo(await pgpEngine.getKeyInfo(pk)); }
-                catch { /* ignore */ }
+                try {
+                    setKeyInfo(await pgpEngine.getKeyInfo(pk));
+                } catch { /* ignore */ }
             }
             setLoading(false);
         })();
     }, []);
 
     if (loading) return <Text>Loading...</Text>;
-    if (!keyInfo) return (
-        <div style={{ padding: "16px", textAlign: "center" }}>
-            <Text variant="heading-md/normal">No key pair configured</Text>
-            <Text variant="text-md/normal" style={{ color: "var(--text-muted)", marginTop: "8px" }}>
-                Go to Generate tab to create a new key.
-            </Text>
-        </div>
-    );
+    if (!keyInfo) {
+        return (
+            <div style={{ padding: "16px", textAlign: "center" }}>
+                <Text variant="heading-md/normal">No key pair configured</Text>
+                <Text variant="text-md/normal" style={{ color: "var(--text-muted)", marginTop: "8px" }}>
+                    Go to Generate tab to create a new key.
+                </Text>
+            </div>
+        );
+    }
+
+    const publicKey = pgpEngine.getPublicKey() || "";
 
     return (
         <div style={{ padding: "8px" }}>
-            <Forms.FormSection title="Key Information">
-                <div style={{ background: "var(--background-secondary)", padding: "16px", borderRadius: "8px", marginBottom: "16px" }}>
-                    <div style={{ marginBottom: "8px" }}><Text variant="text-sm/semibold">Fingerprint:</Text></div>
-                    <Text style={{ fontFamily: "monospace", wordBreak: "break-all" }}>{formatFingerprint(keyInfo.fingerprint)}</Text>
-                    <div style={{ marginTop: "12px", marginBottom: "8px" }}><Text variant="text-sm/semibold">User ID:</Text></div>
+            <section className={Margins.bottom16}>
+                <Forms.FormTitle>Key Information</Forms.FormTitle>
+                <div
+                    style={{
+                        background: "var(--background-secondary)",
+                        padding: "16px",
+                        borderRadius: "8px",
+                    }}
+                >
+                    <div style={{ marginBottom: "8px" }}>
+                        <Text variant="text-sm/semibold">Fingerprint:</Text>
+                    </div>
+                    <Text style={{ fontFamily: "monospace", wordBreak: "break-all" }}>
+                        {formatFingerprint(keyInfo.fingerprint)}
+                    </Text>
+                    <div style={{ marginTop: "12px", marginBottom: "8px" }}>
+                        <Text variant="text-sm/semibold">User ID:</Text>
+                    </div>
                     <Text>{keyInfo.userIDs.join(", ")}</Text>
                 </div>
-            </Forms.FormSection>
-            <Forms.FormSection title="Public Key">
-                <TextArea value={pgpEngine.getPublicKey() || ""} disabled rows={6} style={{ fontFamily: "monospace", fontSize: "11px" }} />
+            </section>
+            <section>
+                <Forms.FormTitle>Public Key</Forms.FormTitle>
+                <TextArea
+                    value={publicKey}
+                    onChange={() => { /* read-only */ }}
+                    disabled
+                    rows={6}
+                    style={{ fontFamily: "monospace", fontSize: "11px" }}
+                />
                 <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
-                    <Button onClick={() => { navigator.clipboard.writeText(pgpEngine.getPublicKey()!); Toasts.show({ message: "Copied!", type: Toasts.Type.SUCCESS, id: Toasts.genId() }); }}>Copy</Button>
-                    <Button color={Button.Colors.RED} onClick={() => { if (confirm("Delete keys?")) { pgpEngine.clearKeys(); setKeyInfo(null); } }}>Delete</Button>
+                    <Button
+                        onClick={() => {
+                            navigator.clipboard.writeText(publicKey);
+                            toast("Copied!", Toasts.Type.SUCCESS);
+                        }}
+                    >
+                        Copy
+                    </Button>
+                    <Button
+                        color={Button.Colors.RED}
+                        onClick={() => {
+                            if (confirm("Delete keys?")) {
+                                pgpEngine.clearKeys();
+                                setKeyInfo(null);
+                            }
+                        }}
+                    >
+                        Delete
+                    </Button>
                 </div>
-            </Forms.FormSection>
+            </section>
         </div>
     );
 }
@@ -525,33 +630,86 @@ function MyKeyTab() {
 function ContactsTab() {
     const [contacts, setContacts] = useState(keyManager.getAllKeysWithUsers());
 
-    if (contacts.length === 0) return (
-        <div style={{ padding: "16px", textAlign: "center" }}>
-            <Text variant="heading-md/normal">No contacts</Text>
-            <Text variant="text-md/normal" style={{ color: "var(--text-muted)" }}>Import keys in the Import tab.</Text>
-        </div>
-    );
+    if (contacts.length === 0) {
+        return (
+            <div style={{ padding: "16px", textAlign: "center" }}>
+                <Text variant="heading-md/normal">No contacts</Text>
+                <Text variant="text-md/normal" style={{ color: "var(--text-muted)" }}>
+                    Import keys in the Import tab.
+                </Text>
+            </div>
+        );
+    }
 
     return (
         <div style={{ padding: "8px" }}>
-            <Forms.FormSection title={`Contacts (${contacts.length})`}>
-                {contacts.map(({ userId, key }) => {
-                    const user = UserStore.getUser(userId);
-                    return (
-                        <div key={userId} style={{ background: "var(--background-secondary)", padding: "12px", borderRadius: "8px", marginBottom: "8px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <Forms.FormTitle>Contacts ({contacts.length})</Forms.FormTitle>
+            {contacts.map(({ userId, key }) => {
+                const user = UserStore.getUser(userId);
+                return (
+                    <div
+                        key={userId}
+                        style={{
+                            background: "var(--background-secondary)",
+                            padding: "12px",
+                            borderRadius: "8px",
+                            marginBottom: "8px",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                        }}
+                    >
+                        <div>
+                            <Text variant="text-md/semibold">{user?.username || userId}</Text>
+                            {key.verified && (
+                                <span
+                                    style={{
+                                        marginLeft: "8px",
+                                        background: "var(--status-positive)",
+                                        color: "white",
+                                        padding: "2px 6px",
+                                        borderRadius: "4px",
+                                        fontSize: "10px",
+                                    }}
+                                >
+                                    ✓
+                                </span>
+                            )}
                             <div>
-                                <Text variant="text-md/semibold">{user?.username || userId}</Text>
-                                {key.verified && <span style={{ marginLeft: "8px", background: "var(--status-positive)", color: "white", padding: "2px 6px", borderRadius: "4px", fontSize: "10px" }}>✓</span>}
-                                <div><Text variant="text-xs/normal" style={{ fontFamily: "monospace", color: "var(--text-muted)" }}>{key.fingerprint.substring(0, 16)}...</Text></div>
-                            </div>
-                            <div style={{ display: "flex", gap: "8px" }}>
-                                {!key.verified && <Button size={Button.Sizes.SMALL} onClick={() => { keyManager.verifyKey(userId); setContacts(keyManager.getAllKeysWithUsers()); }}>Verify</Button>}
-                                <Button size={Button.Sizes.SMALL} color={Button.Colors.RED} onClick={() => { keyManager.removeKeyForUser(userId); setContacts(keyManager.getAllKeysWithUsers()); }}>Remove</Button>
+                                <Text
+                                    variant="text-xs/normal"
+                                    style={{ fontFamily: "monospace", color: "var(--text-muted)" }}
+                                >
+                                    {key.fingerprint.substring(0, 16)}...
+                                </Text>
                             </div>
                         </div>
-                    );
-                })}
-            </Forms.FormSection>
+                        <div style={{ display: "flex", gap: "8px" }}>
+                            {!key.verified && (
+                                <Button
+                                    size={Button.Sizes.SMALL}
+                                    onClick={() => {
+                                        keyManager.verifyKey(userId);
+                                        setContacts(keyManager.getAllKeysWithUsers());
+                                    }}
+                                >
+                                    Verify
+                                </Button>
+                            )}
+                            <Button
+                                size={Button.Sizes.SMALL}
+                                color={Button.Colors.RED}
+                                onClick={() => {
+                                    keyManager.removeKeyForUser(userId);
+                                    setContacts(keyManager.getAllKeysWithUsers());
+                                }}
+                            >
+                                Remove
+                            </Button>
+                        </div>
+                    </div>
+                );
+            })}
         </div>
     );
 }
@@ -565,17 +723,29 @@ function GenerateTab() {
     const [generating, setGenerating] = useState(false);
 
     const generate = useCallback(async () => {
-        if (!name || !email) { Toasts.show({ message: "Name and email required", type: Toasts.Type.FAILURE, id: Toasts.genId() }); return; }
-        if (pass !== pass2) { Toasts.show({ message: "Passphrases don't match", type: Toasts.Type.FAILURE, id: Toasts.genId() }); return; }
-        if (pass.length < 8) { Toasts.show({ message: "Passphrase too short (8+ chars)", type: Toasts.Type.FAILURE, id: Toasts.genId() }); return; }
+        if (!name || !email) {
+            toast("Name and email required", Toasts.Type.FAILURE);
+            return;
+        }
+        if (pass !== pass2) {
+            toast("Passphrases don't match", Toasts.Type.FAILURE);
+            return;
+        }
+        if (pass.length < 8) {
+            toast("Passphrase too short (8+ chars)", Toasts.Type.FAILURE);
+            return;
+        }
 
         setGenerating(true);
         try {
             await pgpEngine.generateKeyPair(name, email, pass, type);
-            Toasts.show({ message: "Key pair generated!", type: Toasts.Type.SUCCESS, id: Toasts.genId() });
-            setName(""); setEmail(""); setPass(""); setPass2("");
+            toast("Key pair generated!", Toasts.Type.SUCCESS);
+            setName("");
+            setEmail("");
+            setPass("");
+            setPass2("");
         } catch (e) {
-            Toasts.show({ message: `Error: ${e}`, type: Toasts.Type.FAILURE, id: Toasts.genId() });
+            toast(`Error: ${e}`, Toasts.Type.FAILURE);
         } finally {
             setGenerating(false);
         }
@@ -583,19 +753,46 @@ function GenerateTab() {
 
     return (
         <div style={{ padding: "8px" }}>
-            <Forms.FormSection title="Generate New Key Pair">
-                <Forms.FormTitle>Name</Forms.FormTitle>
-                <TextInput value={name} onChange={setName} placeholder="Your Name" className={Margins.bottom16} />
-                <Forms.FormTitle>Email</Forms.FormTitle>
-                <TextInput value={email} onChange={setEmail} placeholder="you@example.com" className={Margins.bottom16} />
-                <Forms.FormTitle>Passphrase</Forms.FormTitle>
-                <TextInput type="password" value={pass} onChange={setPass} placeholder="Min 8 characters" className={Margins.bottom16} />
-                <Forms.FormTitle>Confirm Passphrase</Forms.FormTitle>
-                <TextInput type="password" value={pass2} onChange={setPass2} placeholder="Confirm" className={Margins.bottom16} />
-                <Forms.FormTitle>Key Type</Forms.FormTitle>
-                <Select options={[{ value: "ecc", label: "ECC (Curve25519)" }, { value: "rsa", label: "RSA 4096" }]} select={setType} isSelected={v => v === type} serialize={v => v} className={Margins.bottom16} />
-                <Button onClick={generate} disabled={generating}>{generating ? "Generating..." : "Generate"}</Button>
-            </Forms.FormSection>
+            <Forms.FormTitle>Generate New Key Pair</Forms.FormTitle>
+            <Forms.FormTitle>Name</Forms.FormTitle>
+            <TextInput value={name} onChange={setName} placeholder="Your Name" className={Margins.bottom16} />
+            <Forms.FormTitle>Email</Forms.FormTitle>
+            <TextInput
+                value={email}
+                onChange={setEmail}
+                placeholder="you@example.com"
+                className={Margins.bottom16}
+            />
+            <Forms.FormTitle>Passphrase</Forms.FormTitle>
+            <TextInput
+                type="password"
+                value={pass}
+                onChange={setPass}
+                placeholder="Min 8 characters"
+                className={Margins.bottom16}
+            />
+            <Forms.FormTitle>Confirm Passphrase</Forms.FormTitle>
+            <TextInput
+                type="password"
+                value={pass2}
+                onChange={setPass2}
+                placeholder="Confirm"
+                className={Margins.bottom16}
+            />
+            <Forms.FormTitle>Key Type</Forms.FormTitle>
+            <Select
+                options={[
+                    { value: "ecc", label: "ECC (Curve25519)" },
+                    { value: "rsa", label: "RSA 4096" },
+                ]}
+                select={setType}
+                isSelected={v => v === type}
+                serialize={v => String(v)}
+                className={Margins.bottom16}
+            />
+            <Button onClick={generate} disabled={generating}>
+                {generating ? "Generating..." : "Generate"}
+            </Button>
         </div>
     );
 }
@@ -608,20 +805,29 @@ function ImportTab() {
     const [importing, setImporting] = useState(false);
 
     const doImport = useCallback(async () => {
-        if (!key.trim()) { Toasts.show({ message: "Paste a key", type: Toasts.Type.FAILURE, id: Toasts.genId() }); return; }
+        if (!key.trim()) {
+            toast("Paste a key", Toasts.Type.FAILURE);
+            return;
+        }
         setImporting(true);
         try {
             if (mode === "private") {
                 await pgpEngine.importPrivateKey(key, pass);
-                Toasts.show({ message: "Private key imported!", type: Toasts.Type.SUCCESS, id: Toasts.genId() });
+                toast("Private key imported!", Toasts.Type.SUCCESS);
             } else {
-                if (!userId.trim()) { Toasts.show({ message: "Enter user ID", type: Toasts.Type.FAILURE, id: Toasts.genId() }); setImporting(false); return; }
-                await keyManager.importPublicKeyForUser(userId, key);
-                Toasts.show({ message: "Contact key imported!", type: Toasts.Type.SUCCESS, id: Toasts.genId() });
+                if (!userId.trim()) {
+                    toast("Enter user ID", Toasts.Type.FAILURE);
+                    setImporting(false);
+                    return;
+                }
+                await keyManager.importPublicKeyForUser(userId.trim(), key);
+                toast("Contact key imported!", Toasts.Type.SUCCESS);
             }
-            setKey(""); setPass(""); setUserId("");
+            setKey("");
+            setPass("");
+            setUserId("");
         } catch (e) {
-            Toasts.show({ message: `Error: ${e}`, type: Toasts.Type.FAILURE, id: Toasts.genId() });
+            toast(`Error: ${e}`, Toasts.Type.FAILURE);
         } finally {
             setImporting(false);
         }
@@ -629,25 +835,53 @@ function ImportTab() {
 
     return (
         <div style={{ padding: "8px" }}>
-            <Forms.FormSection title="Import Key">
-                <Forms.FormTitle>Type</Forms.FormTitle>
-                <Select options={[{ value: "contact", label: "Contact's Public Key" }, { value: "private", label: "My Private Key" }]} select={setMode} isSelected={v => v === mode} serialize={v => v} className={Margins.bottom16} />
-                {mode === "contact" && (
-                    <>
-                        <Forms.FormTitle>Discord User ID</Forms.FormTitle>
-                        <TextInput value={userId} onChange={setUserId} placeholder="Right-click user → Copy ID" className={Margins.bottom16} />
-                    </>
-                )}
-                <Forms.FormTitle>PGP Key</Forms.FormTitle>
-                <TextArea value={key} onChange={setKey} placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" rows={8} style={{ fontFamily: "monospace", fontSize: "11px" }} className={Margins.bottom16} />
-                {mode === "private" && (
-                    <>
-                        <Forms.FormTitle>Passphrase</Forms.FormTitle>
-                        <TextInput type="password" value={pass} onChange={setPass} placeholder="Key passphrase" className={Margins.bottom16} />
-                    </>
-                )}
-                <Button onClick={doImport} disabled={importing}>{importing ? "Importing..." : "Import"}</Button>
-            </Forms.FormSection>
+            <Forms.FormTitle>Import Key</Forms.FormTitle>
+            <Forms.FormTitle>Type</Forms.FormTitle>
+            <Select
+                options={[
+                    { value: "contact", label: "Contact's Public Key" },
+                    { value: "private", label: "My Private Key" },
+                ]}
+                select={setMode}
+                isSelected={v => v === mode}
+                serialize={v => String(v)}
+                className={Margins.bottom16}
+            />
+            {mode === "contact" && (
+                <>
+                    <Forms.FormTitle>Discord User ID</Forms.FormTitle>
+                    <TextInput
+                        value={userId}
+                        onChange={setUserId}
+                        placeholder="Right-click user → Copy User ID"
+                        className={Margins.bottom16}
+                    />
+                </>
+            )}
+            <Forms.FormTitle>PGP Key</Forms.FormTitle>
+            <TextArea
+                value={key}
+                onChange={setKey}
+                placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----"
+                rows={8}
+                style={{ fontFamily: "monospace", fontSize: "11px" }}
+                className={Margins.bottom16}
+            />
+            {mode === "private" && (
+                <>
+                    <Forms.FormTitle>Passphrase</Forms.FormTitle>
+                    <TextInput
+                        type="password"
+                        value={pass}
+                        onChange={setPass}
+                        placeholder="Key passphrase"
+                        className={Margins.bottom16}
+                    />
+                </>
+            )}
+            <Button onClick={doImport} disabled={importing}>
+                {importing ? "Importing..." : "Import"}
+            </Button>
         </div>
     );
 }
@@ -655,7 +889,7 @@ function ImportTab() {
 function KeyserverTab() {
     const [query, setQuery] = useState("");
     const [searching, setSearching] = useState(false);
-    const [results, setResults] = useState<Array<{ key: string; info: any }>>([]);
+    const [results, setResults] = useState<KeyserverResult[]>([]);
     const [selected, setSelected] = useState<string | null>(null);
     const [importId, setImportId] = useState("");
 
@@ -664,17 +898,20 @@ function KeyserverTab() {
         setSearching(true);
         setResults([]);
         try {
-            const r = await pgpEngine.searchKeyserver(query);
+            const r = await pgpEngine.searchKeyserver(query.trim());
             if (r.found) {
-                const res = [];
+                const res: KeyserverResult[] = [];
                 for (const k of r.keys.slice(0, 5)) {
-                    try { res.push({ key: k, info: await pgpEngine.getKeyInfo(k) }); }
-                    catch { res.push({ key: k, info: null }); }
+                    try {
+                        res.push({ key: k, info: await pgpEngine.getKeyInfo(k) });
+                    } catch {
+                        res.push({ key: k, info: null });
+                    }
                 }
                 setResults(res);
-                Toasts.show({ message: `Found ${r.keys.length} key(s)`, type: Toasts.Type.SUCCESS, id: Toasts.genId() });
+                toast(`Found ${r.keys.length} key(s)`, Toasts.Type.SUCCESS);
             } else {
-                Toasts.show({ message: "No keys found", type: Toasts.Type.FAILURE, id: Toasts.genId() });
+                toast("No keys found", Toasts.Type.FAILURE);
             }
         } finally {
             setSearching(false);
@@ -683,43 +920,98 @@ function KeyserverTab() {
 
     return (
         <div style={{ padding: "8px" }}>
-            <Forms.FormSection title="Search Keyserver">
-                <div style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
-                    <TextInput value={query} onChange={setQuery} placeholder="Email or key ID" style={{ flex: 1 }} />
-                    <Button onClick={search} disabled={searching}>{searching ? "..." : "Search"}</Button>
-                </div>
-                {results.length > 0 && (
-                    <div style={{ background: "var(--background-secondary)", padding: "12px", borderRadius: "8px" }}>
-                        {results.map(({ key, info }, i) => (
-                            <div key={i} onClick={() => setSelected(key)} style={{ padding: "8px", marginBottom: "4px", borderRadius: "4px", cursor: "pointer", background: selected === key ? "var(--brand-experiment)" : "var(--background-tertiary)" }}>
-                                <Text variant="text-sm/semibold">{info?.userIDs[0] || `Key ${i + 1}`}</Text>
-                                {info && <div><Text variant="text-xs/normal" style={{ fontFamily: "monospace" }}>{info.fingerprint.substring(0, 16)}...</Text></div>}
-                            </div>
-                        ))}
-                        {selected && (
-                            <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
-                                <TextInput value={importId} onChange={setImportId} placeholder="Discord User ID" style={{ flex: 1 }} />
-                                <Button onClick={async () => {
+            <Forms.FormTitle>Search Keyserver (keys.openpgp.org)</Forms.FormTitle>
+            <div style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
+                <TextInput
+                    value={query}
+                    onChange={setQuery}
+                    placeholder="Email or key ID"
+                    style={{ flex: 1 }}
+                />
+                <Button onClick={search} disabled={searching}>
+                    {searching ? "..." : "Search"}
+                </Button>
+            </div>
+            {results.length > 0 && (
+                <div
+                    style={{
+                        background: "var(--background-secondary)",
+                        padding: "12px",
+                        borderRadius: "8px",
+                    }}
+                >
+                    {results.map(({ key, info }, i) => (
+                        <div
+                            key={i}
+                            onClick={() => setSelected(key)}
+                            style={{
+                                padding: "8px",
+                                marginBottom: "4px",
+                                borderRadius: "4px",
+                                cursor: "pointer",
+                                background:
+                                    selected === key
+                                        ? "var(--brand-experiment)"
+                                        : "var(--background-tertiary)",
+                            }}
+                        >
+                            <Text variant="text-sm/semibold">
+                                {info?.userIDs?.[0] || `Key ${i + 1}`}
+                            </Text>
+                            {info && (
+                                <div>
+                                    <Text
+                                        variant="text-xs/normal"
+                                        style={{ fontFamily: "monospace" }}
+                                    >
+                                        {info.fingerprint.substring(0, 16)}...
+                                    </Text>
+                                </div>
+                            )}
+                        </div>
+                    ))}
+                    {selected && (
+                        <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
+                            <TextInput
+                                value={importId}
+                                onChange={setImportId}
+                                placeholder="Discord User ID"
+                                style={{ flex: 1 }}
+                            />
+                            <Button
+                                onClick={async () => {
                                     if (!importId.trim()) return;
                                     try {
-                                        await keyManager.importPublicKeyForUser(importId, selected);
-                                        Toasts.show({ message: "Imported!", type: Toasts.Type.SUCCESS, id: Toasts.genId() });
-                                        setSelected(null); setImportId("");
+                                        await keyManager.importPublicKeyForUser(
+                                            importId.trim(),
+                                            selected
+                                        );
+                                        toast("Imported!", Toasts.Type.SUCCESS);
+                                        setSelected(null);
+                                        setImportId("");
                                     } catch (e) {
-                                        Toasts.show({ message: `Error: ${e}`, type: Toasts.Type.FAILURE, id: Toasts.genId() });
+                                        toast(`Error: ${e}`, Toasts.Type.FAILURE);
                                     }
-                                }}>Import</Button>
-                            </div>
-                        )}
-                    </div>
-                )}
-            </Forms.FormSection>
+                                }}
+                            >
+                                Import
+                            </Button>
+                        </div>
+                    )}
+                </div>
+            )}
         </div>
     );
 }
 
 function openKeyManagerModal() {
-    openModal(props => <KeyManagerModal onClose={props.onClose} />);
+    openModal(props => <KeyManagerModal {...props} />);
+}
+
+async function ensureOpenPGP() {
+    if (!openpgpLoaded) {
+        await loadOpenPGP();
+    }
 }
 
 // ============================================================================
@@ -729,92 +1021,199 @@ function openKeyManagerModal() {
 export default definePlugin({
     name: "PGP",
     description: "End-to-end PGP encryption for Discord. Use /pgp commands.",
-    authors: [{ name: "You", id: 0n }],
+    authors: [{ name: "17z7h0m4s", id: 0n }],
+    dependencies: ["CommandsAPI"],
+    tags: ["Privacy", "Utility"],
     settings,
 
     commands: [
         {
             name: "pgp",
             description: "PGP encryption commands",
+            inputType: ApplicationCommandInputType.BUILT_IN_TEXT,
             options: [
-                { name: "keys", description: "Open key manager", type: 1 },
-                { name: "encrypt", description: "Encrypt a message", type: 1, options: [
-                    { name: "message", description: "Message", type: 3, required: true },
-                    { name: "user", description: "Recipient", type: 6, required: true }
-                ]},
-                { name: "decrypt", description: "Decrypt a message", type: 1, options: [
-                    { name: "message", description: "PGP message", type: 3, required: true }
-                ]},
-                { name: "sign", description: "Sign a message", type: 1, options: [
-                    { name: "message", description: "Message", type: 3, required: true }
-                ]},
-                { name: "verify", description: "Verify signature", type: 1, options: [
-                    { name: "message", description: "Signed message", type: 3, required: true }
-                ]},
-                { name: "sharekey", description: "Share your public key", type: 1 },
-                { name: "fingerprint", description: "Show your fingerprint", type: 1 },
+                {
+                    name: "keys",
+                    description: "Open key manager",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                },
+                {
+                    name: "encrypt",
+                    description: "Encrypt a message",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                    options: [
+                        {
+                            name: "message",
+                            description: "Message to encrypt",
+                            type: ApplicationCommandOptionType.STRING,
+                            required: true,
+                        },
+                        {
+                            name: "user",
+                            description: "Recipient",
+                            type: ApplicationCommandOptionType.USER,
+                            required: true,
+                        },
+                    ],
+                },
+                {
+                    name: "decrypt",
+                    description: "Decrypt a message",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                    options: [
+                        {
+                            name: "message",
+                            description: "PGP message block",
+                            type: ApplicationCommandOptionType.STRING,
+                            required: true,
+                        },
+                    ],
+                },
+                {
+                    name: "sign",
+                    description: "Sign a message",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                    options: [
+                        {
+                            name: "message",
+                            description: "Message to sign",
+                            type: ApplicationCommandOptionType.STRING,
+                            required: true,
+                        },
+                    ],
+                },
+                {
+                    name: "verify",
+                    description: "Verify a signature",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                    options: [
+                        {
+                            name: "message",
+                            description: "Signed message",
+                            type: ApplicationCommandOptionType.STRING,
+                            required: true,
+                        },
+                    ],
+                },
+                {
+                    name: "sharekey",
+                    description: "Share your public key",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                },
+                {
+                    name: "fingerprint",
+                    description: "Show your fingerprint",
+                    type: ApplicationCommandOptionType.SUB_COMMAND,
+                },
             ],
-            async execute(args, ctx) {
-                // Ensure OpenPGP is loaded
-                if (!openpgpLoaded) {
-                    try {
-                        await loadOpenPGP();
-                    } catch {
-                        return { content: "❌ Failed to load OpenPGP.js" };
-                    }
+            async execute(args) {
+                try {
+                    await ensureOpenPGP();
+                } catch {
+                    return { content: "❌ Failed to load OpenPGP.js (CDN blocked?)" };
                 }
 
-                const sub = args[0];
-                const getOpt = (n: string) => sub.options?.find((o: any) => o.name === n)?.value;
+                const sub =
+                    args.find(
+                        a =>
+                            a.name === "keys" ||
+                            a.name === "encrypt" ||
+                            a.name === "decrypt" ||
+                            a.name === "sign" ||
+                            a.name === "verify" ||
+                            a.name === "sharekey" ||
+                            a.name === "fingerprint"
+                    ) ?? args[0];
 
-                switch (sub.name) {
+                const subName = sub?.name;
+                const getOpt = (n: string) =>
+                    findOption(args, n) ??
+                    (sub as any)?.options?.find((o: any) => o.name === n)?.value;
+
+                switch (subName) {
                     case "keys":
                         openKeyManagerModal();
                         return { content: "Opening key manager..." };
 
                     case "encrypt": {
-                        const key = keyManager.getPublicKeyForUser(getOpt("user"));
-                        if (!key) return { content: "❌ No key for this user. Use `/pgp keys` to import." };
+                        const userId = String(getOpt("user") ?? "");
+                        const message = String(getOpt("message") ?? "");
+                        const key = keyManager.getPublicKeyForUser(userId);
+                        if (!key) {
+                            return {
+                                content:
+                                    "❌ No key for this user. Use `/pgp keys` → Import to add their public key.",
+                            };
+                        }
                         try {
-                            const enc = await pgpEngine.encrypt(getOpt("message"), key, settings.store.signMessages);
-                            return { content: `${settings.store.encryptionIndicator}\n${enc}` };
-                        } catch (e) { return { content: `❌ ${e}` }; }
+                            const enc = await pgpEngine.encrypt(
+                                message,
+                                key,
+                                settings.store.signMessages
+                            );
+                            return {
+                                content: `${settings.store.encryptionIndicator}\n${enc}`,
+                            };
+                        } catch (e) {
+                            return { content: `❌ ${e}` };
+                        }
                     }
 
                     case "decrypt": {
                         try {
-                            const r = await pgpEngine.decrypt(getOpt("message"));
-                            return { content: `🔓${r.verified ? " ✅" : ""}\n${r.decrypted}` };
-                        } catch (e) { return { content: `❌ ${e}` }; }
+                            const r = await pgpEngine.decrypt(String(getOpt("message") ?? ""));
+                            return {
+                                content: `🔓${r.verified ? " ✅" : ""}\n${r.decrypted}`,
+                            };
+                        } catch (e) {
+                            return { content: `❌ ${e}` };
+                        }
                     }
 
                     case "sign": {
-                        if (!pgpEngine.hasKeyPair()) return { content: "❌ No key. Use `/pgp keys` to generate." };
+                        if (!pgpEngine.hasKeyPair()) {
+                            return { content: "❌ No key. Use `/pgp keys` to generate one." };
+                        }
                         try {
-                            const s = await pgpEngine.sign(getOpt("message"));
+                            const s = await pgpEngine.sign(String(getOpt("message") ?? ""));
                             return { content: `✍️\n\`\`\`\n${s}\n\`\`\`` };
-                        } catch (e) { return { content: `❌ ${e}` }; }
+                        } catch (e) {
+                            return { content: `❌ ${e}` };
+                        }
                     }
 
                     case "verify": {
                         try {
-                            const r = await pgpEngine.verify(getOpt("message"));
-                            return { content: r.valid ? `✅ Valid signature\n\n${r.text}` : `❌ Invalid\n\n${r.text}` };
-                        } catch (e) { return { content: `❌ ${e}` }; }
+                            const r = await pgpEngine.verify(String(getOpt("message") ?? ""));
+                            return {
+                                content: r.valid
+                                    ? `✅ Valid signature\n\n${r.text}`
+                                    : `❌ Invalid\n\n${r.text}`,
+                            };
+                        } catch (e) {
+                            return { content: `❌ ${e}` };
+                        }
                     }
 
                     case "sharekey": {
                         const k = pgpEngine.getPublicKey();
-                        return k ? { content: `📤\n\`\`\`\n${k}\n\`\`\`` } : { content: "❌ No key configured" };
+                        return k
+                            ? { content: `📤\n\`\`\`\n${k}\n\`\`\`` }
+                            : { content: "❌ No key configured" };
                     }
 
                     case "fingerprint": {
                         const fp = pgpEngine.getFingerprint();
-                        return fp ? { content: `🔑 \`${formatFingerprint(fp)}\`` } : { content: "❌ No key configured" };
+                        return fp
+                            ? { content: `🔑 \`${formatFingerprint(fp)}\`` }
+                            : { content: "❌ No key configured" };
                     }
+
+                    default:
+                        return { content: "❌ Unknown subcommand" };
                 }
-            }
-        }
+            },
+        },
     ],
 
     async start() {
