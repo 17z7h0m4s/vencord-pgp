@@ -22,17 +22,15 @@ Encrypt your Discord DMs with OpenPGP. Inspired by [gnupg-discord](https://githu
 ## Installation
 
 1. Clone this repo into your Vencord userplugins folder:
-   ```bash
-   cd path/to/Vencord/src/userplugins
-   git clone https://github.com/17z7h0m4s/vencord-pgp.git PGP
-   ```
 
-   Or manually copy `index.tsx` to `src/userplugins/PGP/index.tsx`
+       cd path/to/Vencord/src/userplugins
+       git clone https://github.com/17z7h0m4s/vencord-pgp.git PGP
+
+   Or manually copy index.tsx to src/userplugins/PGP/index.tsx
 
 2. Build Vencord:
-   ```bash
-   pnpm build
-   ```
+
+       pnpm build
 
 3. Restart Discord
 
@@ -40,25 +38,19 @@ Encrypt your Discord DMs with OpenPGP. Inspired by [gnupg-discord](https://githu
 
 ### Generate Your Key Pair
 
-```
-/pgp keys
-```
+    /pgp keys
 
 Go to the **Generate** tab, fill in your details, and create a passphrase.
 
 ### Share Your Public Key
 
-```
-/pgp sharekey
-```
+    /pgp sharekey
 
 Send this to people you want to communicate with securely.
 
 ### Import Someone's Key
 
-```
-/pgp keys
-```
+    /pgp keys
 
 Go to **Import** tab → paste their public key → enter their Discord User ID.
 
@@ -66,27 +58,19 @@ Or search keyservers in the **Keyserver** tab.
 
 ### Encrypt a Message
 
-```
-/pgp encrypt message:Your secret message here user:@recipient
-```
+    /pgp encrypt message:Your secret message here user:@recipient
 
 ### Decrypt a Message
 
-```
-/pgp decrypt message:-----BEGIN PGP MESSAGE-----...-----END PGP MESSAGE-----
-```
+    /pgp decrypt message:-----BEGIN PGP MESSAGE-----...-----END PGP MESSAGE-----
 
 ### Sign a Message
 
-```
-/pgp sign message:I wrote this message
-```
+    /pgp sign message:I wrote this message
 
 ### Verify a Signature
 
-```
-/pgp verify message:-----BEGIN PGP SIGNED MESSAGE-----...-----END PGP SIGNATURE-----
-```
+    /pgp verify message:-----BEGIN PGP SIGNED MESSAGE-----...-----END PGP SIGNATURE-----
 
 ## Commands
 
@@ -102,10 +86,12 @@ Or search keyservers in the **Keyserver** tab.
 
 ## How It Works
 
-- Uses [OpenPGP.js](https://openpgpjs.org/) loaded from CDN
+- Uses [OpenPGP.js](https://openpgpjs.org/) loaded from CDN (jsDelivr, with unpkg as fallback)
 - Keys stored locally in Vencord settings
 - All encryption/decryption happens client-side
 - No data sent to external servers (except optional keyserver lookups)
+
+If OpenPGP fails to load, check the Discord console — CSP may block CDN scripts in some environments.
 
 ## Security Considerations
 
